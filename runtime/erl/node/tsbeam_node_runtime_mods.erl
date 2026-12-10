@@ -3396,6 +3396,10 @@ count_pos_params({param_pos, next}) -> 1;
 count_pos_params({binop, _, L, R}) -> count_pos_params(L) + count_pos_params(R);
 count_pos_params({unop, _, E}) -> count_pos_params(E);
 count_pos_params({call, _, Args}) -> lists:sum([count_pos_params(A) || A <- Args]);
+count_pos_params({case_expr, Base, Branches, ElseE}) ->
+    (case Base of undefined -> 0; _ -> count_pos_params(Base) end) +
+    lists:sum([count_pos_params(W) + count_pos_params(T) || {W, T} <- Branches]) +
+    (case ElseE of undefined -> 0; _ -> count_pos_params(ElseE) end);
 count_pos_params(_) -> 0.
 
 exec_delete(DbObj, [{word, <<"FROM">>, _}, NameTok | Rest0], BindCtx) ->
@@ -3525,6 +3529,13 @@ parse_sql_mul_loop(L, Rest) -> {L, Rest}.
 parse_sql_primary([{num, N} | Rest]) -> {{lit, N}, Rest};
 parse_sql_primary([{str, S} | Rest]) -> {{lit, S}, Rest};
 parse_sql_primary([{punc, <<"-">>}, {num, N} | Rest]) -> {{lit, -N}, Rest};
+parse_sql_primary([{word, <<"CASE">>, _} | Rest]) ->
+    {BaseExpr, Rest1} = case Rest of
+        [{word, <<"WHEN">>, _} | _] -> {undefined, Rest};
+        _ -> parse_sql_expr(Rest)
+    end,
+    {Branches, ElseExpr, Rest2} = parse_sql_case_branches(Rest1, []),
+    {{case_expr, BaseExpr, Branches, ElseExpr}, Rest2};
 parse_sql_primary([{word, <<"NULL">>, _} | Rest]) -> {{lit, null}, Rest};
 parse_sql_primary([{word, <<"TRUE">>, _} | Rest]) -> {{lit, 1}, Rest};
 parse_sql_primary([{word, <<"FALSE">>, _} | Rest]) -> {{lit, 0}, Rest};
@@ -3544,6 +3555,16 @@ parse_sql_primary([Tok, {punc, <<".">>}, ColTok | Rest]) ->
     {{col, <<T/binary, ".", C/binary>>}, Rest};
 parse_sql_primary([Tok | Rest]) ->
     {{col, sql_tok_name(Tok)}, Rest}.
+
+parse_sql_case_branches([{word, <<"WHEN">>, _} | Rest], Acc) ->
+    {WhenE, [{word, <<"THEN">>, _} | Rest1]} = parse_sql_expr(Rest),
+    {ThenE, Rest2} = parse_sql_expr(Rest1),
+    parse_sql_case_branches(Rest2, [{WhenE, ThenE} | Acc]);
+parse_sql_case_branches([{word, <<"ELSE">>, _} | Rest], Acc) ->
+    {ElseE, [{word, <<"END">>, _} | Rest1]} = parse_sql_expr(Rest),
+    {lists:reverse(Acc), ElseE, Rest1};
+parse_sql_case_branches([{word, <<"END">>, _} | Rest], Acc) ->
+    {lists:reverse(Acc), undefined, Rest}.
 
 eval_sql_expr_list([], _Row, _BindCtx, BIdx) -> {[], BIdx};
 eval_sql_expr_list([E | Rest], Row, BindCtx, BIdx) ->
@@ -3629,6 +3650,12 @@ eval_sql_expr({binop, Op, L, R}, Row, Bind, BIdx) ->
             end
     end,
     {Res, B2};
+eval_sql_expr({case_expr, BaseExpr, Branches, ElseExpr}, Row, Bind, BIdx0) ->
+    {BaseVal, BIdx1} = case BaseExpr of
+        undefined -> {undefined, BIdx0};
+        _ -> eval_sql_expr(BaseExpr, Row, Bind, BIdx0)
+    end,
+    eval_sql_case_branches(BaseExpr =/= undefined, BaseVal, Branches, ElseExpr, Row, Bind, BIdx1);
 eval_sql_expr({call, FnName, Args}, Row, Bind, BIdx) ->
     {Vals, B2} = eval_sql_expr_list(Args, Row, Bind, BIdx),
     Res = case {string:uppercase(FnName), Vals} of
@@ -3644,6 +3671,28 @@ eval_sql_expr({call, FnName, Args}, Row, Bind, BIdx) ->
         _ -> null
     end,
     {Res, B2}.
+
+eval_sql_case_branches(_HasBase, _BaseVal, [], undefined, _Row, _Bind, BIdx) ->
+    {null, BIdx};
+eval_sql_case_branches(_HasBase, _BaseVal, [], ElseExpr, Row, Bind, BIdx) ->
+    eval_sql_expr(ElseExpr, Row, Bind, BIdx);
+eval_sql_case_branches(HasBase, BaseVal, [{WhenE, ThenE} | Rest], ElseExpr, Row, Bind, BIdx0) ->
+    {WV, BIdx1} = eval_sql_expr(WhenE, Row, Bind, BIdx0),
+    Matched = case HasBase of
+        true -> BaseVal =/= null andalso WV =/= null andalso sql_eq(BaseVal, WV);
+        false -> sql_truthy(WV)
+    end,
+    case Matched of
+        true ->
+            {TV, BIdx2} = eval_sql_expr(ThenE, Row, Bind, BIdx1),
+            %% Advance BIdx past any remaining positional params in untaken branches
+            Skip = lists:sum([count_pos_params(W) + count_pos_params(T) || {W, T} <- Rest]) +
+                   (case ElseExpr of undefined -> 0; _ -> count_pos_params(ElseExpr) end),
+            {TV, BIdx2 + Skip};
+        false ->
+            SkipThen = count_pos_params(ThenE),
+            eval_sql_case_branches(HasBase, BaseVal, Rest, ElseExpr, Row, Bind, BIdx1 + SkipThen)
+    end.
 
 sql_truthy(0) -> false;
 sql_truthy(F) when is_float(F), F == 0 -> false;
